@@ -1,0 +1,401 @@
+name: Build TeleDesk Server
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["*"]
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  validate-deployment:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Validate shell scripts and Compose configuration
+        shell: bash
+        env:
+          COTURN_AUTH_SECRET: ci-validation-only-not-for-production
+          COTURN_STATELESS_NONCE_SECRET: ci-validation-only-not-for-production
+        run: |
+          bash -n docker/start.sh docker/generate_certs.sh
+          docker compose --env-file .env.example config --quiet
+
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+            artifact_name: teledesk_server-linux-amd64
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+            artifact_name: teledesk_server-linux-arm64
+
+    container:
+      image: ubuntu:22.04
+      options: --user root
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            gnupg \
+            software-properties-common \
+            git \
+            curl \
+            unzip \
+            build-essential
+
+      - name: Install xmake
+        shell: bash
+        run: |
+          add-apt-repository -y ppa:xmake-io/xmake
+          apt-get update
+          apt-get install -y --no-install-recommends xmake
+
+      - name: Build ${{ matrix.arch }} binary
+        env:
+            XMAKE_GLOBALDIR: /data
+            XMAKE_ROOT: y
+        shell: bash
+        run: |
+          xmake f -m release --root -y
+          xmake b --root -vy teledesk_server
+          BINARY_PATH="$(find build -type f -path '*/release/teledesk_server' | head -n 1)"
+          test -n "${BINARY_PATH}"
+          mkdir -p dist
+          cp "${BINARY_PATH}" "./dist/${{ matrix.artifact_name }}"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ./dist/${{ matrix.artifact_name }}
+          compression-level: 0
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+      - uses: xmake-io/github-action-setup-xmake@3a1a5dddfc7fa625d9a698738334bf55655a861a # v1.2.5
+        with:
+          xmake-version: '3.1.1'
+      - name: Build Windows x64 release
+        run: |
+          xmake f -p windows -a x64 -m release --runtimes=MT -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          xmake b -y teledesk_server
+      - name: Set up Python for the Windows launcher
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Bundle Windows server and update launcher
+        run: |
+          python -m pip install pyinstaller==6.16.0 pywin32==311
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./windows/package.ps1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: teledesk_server-windows-x64
+          path: build/teledesk_server-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  docker-build-check:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref_name != github.event.repository.default_branch }}
+    needs: [validate-deployment, build]
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download amd64 binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: teledesk_server-linux-amd64
+          path: dist
+
+      - name: Prepare runtime binary path
+        shell: bash
+        run: |
+          mv ./dist/teledesk_server-linux-amd64 ./dist/teledesk_server
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Validate TeleDesk Docker image build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: teledesk/teledesk-server:ci
+          cache-from: type=gha,scope=teledesk-server-amd64
+          cache-to: type=gha,scope=teledesk-server-amd64,mode=max
+
+  docker-test:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref_name == github.event.repository.default_branch }}
+    needs: [validate-deployment, build]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-22.04
+            artifact_name: teledesk_server-linux-amd64
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-22.04-arm
+            artifact_name: teledesk_server-linux-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download ${{ matrix.arch }} binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist
+
+      - name: Prepare runtime binary path
+        shell: bash
+        run: |
+          mv "./dist/${{ matrix.artifact_name }}" ./dist/teledesk_server
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push test Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server:test-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server:buildcache-test-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server:buildcache-test-${{ matrix.arch }},mode=max
+
+  docker-test-manifest:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref_name == github.event.repository.default_branch }}
+    needs: docker-test
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create test multi-arch manifest
+        shell: bash
+        run: |
+          IMAGE_NAME=${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server
+
+          docker buildx imagetools create \
+            -t ${IMAGE_NAME}:test \
+            ${IMAGE_NAME}:test-amd64 \
+            ${IMAGE_NAME}:test-arm64
+
+  docker-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [validate-deployment, build]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-22.04
+            artifact_name: teledesk_server-linux-amd64
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-22.04-arm
+            artifact_name: teledesk_server-linux-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download ${{ matrix.arch }} binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist
+
+      - name: Prepare runtime binary path
+        shell: bash
+        run: |
+          mv "./dist/${{ matrix.artifact_name }}" ./dist/teledesk_server
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push Docker image to Docker Hub
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server:${{ github.ref_name }}-${{ matrix.arch }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server:latest-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server:buildcache-${{ matrix.arch }},mode=max
+
+  docker-manifest:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: docker-release
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create multi-arch manifests
+        shell: bash
+        run: |
+          IMAGE_NAME=${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server
+
+          docker buildx imagetools create \
+            -t ${IMAGE_NAME}:${GITHUB_REF_NAME} \
+            ${IMAGE_NAME}:${GITHUB_REF_NAME}-amd64 \
+            ${IMAGE_NAME}:${GITHUB_REF_NAME}-arm64
+
+          docker buildx imagetools create \
+            -t ${IMAGE_NAME}:latest \
+            ${IMAGE_NAME}:latest-amd64 \
+            ${IMAGE_NAME}:latest-arm64
+
+          image="${IMAGE_NAME}:${GITHUB_REF_NAME}"
+          docker buildx imagetools inspect --raw "$image" | jq -e --arg image "$image" '
+            def digest($arch; $variant):
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)
+               | select((.platform.variant // $variant) == $variant) | .digest] | unique
+              | if length == 1 and (.[0] | test("^sha256:[0-9a-f]{64}$"))
+                then .[0] else error("Expected one linux/" + $arch + " image digest") end;
+            {image: $image, platforms: {"linux/amd64": digest("amd64"; "v1"), "linux/arm64": digest("arm64"; "v8")}}
+          ' > docker-image.json
+
+      - name: Save release image digests
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image-digests
+          path: docker-image.json
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, build-windows, docker-manifest]
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: teledesk_server-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: teledesk_server-windows-x64
+          path: dist
+
+      - name: Download release image digests
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image-digests
+          path: dist
+
+      - name: Prepare deployment assets
+        shell: bash
+        env:
+          TELEDESK_IMAGE_REPOSITORY: ${{ secrets.DOCKERHUB_USERNAME }}/teledesk-server
+        run: |
+          cp compose.yaml compose.update.yaml updater/{teledesk-update,install-linux}.py dist/
+          for arch in amd64 arm64; do
+            stage=$(mktemp -d)
+            cp "dist/teledesk_server-linux-${arch}" "$stage/teledesk_server"
+            chmod 0755 "$stage/teledesk_server"
+            cp -r src/admin/web "$stage/admin"
+            cp updater/{teledesk-update,install-linux}.py docker/generate_certs.sh \
+              deploy/linux/install.sh deploy/linux/uninstall.sh deploy/linux/teledesk-server.service "$stage/"
+            chmod 0755 "$stage/generate_certs.sh" "$stage/install.sh" "$stage/uninstall.sh"
+            (cd "$stage" && zip -qr "$GITHUB_WORKSPACE/dist/teledesk_server-linux-${arch}.zip" .)
+          done
+          sed \
+            "s|^TELEDESK_IMAGE=.*|TELEDESK_IMAGE=${TELEDESK_IMAGE_REPOSITORY}:${GITHUB_REF_NAME}|" \
+            .env.example > dist/env.example
+          grep -F "TELEDESK_IMAGE=${TELEDESK_IMAGE_REPOSITORY}:${GITHUB_REF_NAME}" dist/env.example
+          (cd dist && zip -q teledesk-compose.zip compose.yaml compose.update.yaml env.example install-linux.py teledesk-update.py)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/teledesk_server-linux-amd64
+            dist/teledesk_server-linux-arm64
+            dist/teledesk_server-windows-x64.zip
+            dist/teledesk_server-linux-amd64.zip
+            dist/teledesk_server-linux-arm64.zip
+            dist/teledesk-update.py
+            dist/compose.update.yaml
+            dist/teledesk-compose.zip
+            dist/compose.yaml
+            dist/env.example
+            dist/docker-image.json
+          generate_release_notes: true

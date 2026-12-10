@@ -1,0 +1,118 @@
+services:
+  teledesk-server:
+    build:
+      context: .
+      dockerfile: docker/dockerfile
+    image: "${TELEDESK_IMAGE:-teledesk/teledesk-server:latest}"
+    container_name: teledesk_server
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 20s
+    ulimits:
+      nofile:
+        soft: ${TELEDESK_NOFILE:-32768}
+        hard: ${TELEDESK_NOFILE:-32768}
+    environment:
+      TELEDESK_UPDATE_DIR: /run/teledesk-update
+      EXTERNAL_IP: "${EXTERNAL_IP:?Set EXTERNAL_IP in .env}"
+      TELEDESK_MAX_CONNECTIONS: "${TELEDESK_MAX_CONNECTIONS:-8192}"
+      TELEDESK_MAX_HANDSHAKES: "${TELEDESK_MAX_HANDSHAKES:-128}"
+      TELEDESK_HANDSHAKE_SOURCE_CONCURRENCY: "${TELEDESK_HANDSHAKE_SOURCE_CONCURRENCY:-16}"
+      TELEDESK_HANDSHAKE_SOURCE_PER_MINUTE: "${TELEDESK_HANDSHAKE_SOURCE_PER_MINUTE:-120}"
+      TELEDESK_AUTH_WORKERS: "${TELEDESK_AUTH_WORKERS:-2}"
+      TELEDESK_AUTH_QUEUE_CAPACITY: "${TELEDESK_AUTH_QUEUE_CAPACITY:-4096}"
+      TELEDESK_AUTH_SOURCE_CAPACITY: "${TELEDESK_AUTH_SOURCE_CAPACITY:-256}"
+      TELEDESK_AUTH_SOURCE_PER_MINUTE: "${TELEDESK_AUTH_SOURCE_PER_MINUTE:-60}"
+      TELEDESK_AUTH_TIMEOUT_SECONDS: "${TELEDESK_AUTH_TIMEOUT_SECONDS:-600}"
+      TELEDESK_ANNOUNCEMENT_INTERVAL_MS: "${TELEDESK_ANNOUNCEMENT_INTERVAL_MS:-250}"
+      TELEDESK_LOG_RETENTION_DAYS: "${TELEDESK_LOG_RETENTION_DAYS:-185}"
+      TELEDESK_OFFLINE_RETENTION_DAYS: "${TELEDESK_OFFLINE_RETENTION_DAYS:-180}"
+      TELEDESK_RETENTION_INTERVAL_SECONDS: "${TELEDESK_RETENTION_INTERVAL_SECONDS:-3600}"
+      TELEDESK_ADMIN_SESSION_HOURS: "${TELEDESK_ADMIN_SESSION_HOURS:-}"
+      TELEDESK_RISK_SOURCE_FAILURES: "${TELEDESK_RISK_SOURCE_FAILURES:-}"
+      TELEDESK_RISK_PAIR_FAILURES: "${TELEDESK_RISK_PAIR_FAILURES:-}"
+      TELEDESK_RISK_INITIAL_COOLDOWN_SECONDS: "${TELEDESK_RISK_INITIAL_COOLDOWN_SECONDS:-}"
+      TELEDESK_RISK_MAX_COOLDOWN_SECONDS: "${TELEDESK_RISK_MAX_COOLDOWN_SECONDS:-}"
+      TELEDESK_SERVER_PORT: "${TELEDESK_SERVER_PORT:-9099}"
+      TELEDESK_ADMIN_PORT: "${TELEDESK_ADMIN_PORT:-}"
+      TELEDESK_ADMIN_BIND: "${TELEDESK_ADMIN_BIND:-127.0.0.1}"
+      COTURN_PUBLIC_HOST: "${COTURN_PUBLIC_HOST:-}"
+      COTURN_PORT: "${COTURN_PORT:-3478}"
+      COTURN_AUTH_SECRET: "${COTURN_AUTH_SECRET:?Set COTURN_AUTH_SECRET in .env}"
+      COTURN_CREDENTIAL_TTL_SECONDS: "${COTURN_CREDENTIAL_TTL_SECONDS:-3600}"
+      TELEDESK_ICE_SERVERS: "${TELEDESK_ICE_SERVERS:-}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+    volumes:
+      - /var/lib/teledesk-updater/control:/run/teledesk-update:ro
+      - /var/lib/teledesk-updater/control/requests:/run/teledesk-update/requests:rw
+      - "${TELEDESK_DATA_DIR:-/var/lib/teledesk}:/var/lib/teledesk"
+      - "${TELEDESK_LOG_DIR:-/var/log/teledesk}:/var/log/teledesk"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test -s /var/lib/teledesk/certs/api.teledesk.cn.key && test -s /var/lib/teledesk/certs/api.teledesk.cn_bundle.crt
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    logging:
+      # Application files have time-based retention. Avoid an unexpired copy
+      # in Docker's json-file driver, which only supports size/count rotation.
+      driver: none
+
+  coturn:
+    image: "${COTURN_IMAGE:-coturn/coturn:4.17.2-r0-debian@sha256:aa68aab64a3b929d57fc2924c98ea447bf996cf8dade2508e7b71eaf23f1f14e}"
+    container_name: teledesk_coturn
+    network_mode: host
+    restart: unless-stopped
+    user: "0:0"
+    # The image entrypoint expands arguments through `eval echo`; that turns the
+    # required short option `-n` into an empty argument (`echo -n`). Execute
+    # turnserver directly so the command array is passed through unchanged.
+    entrypoint:
+      - turnserver
+    depends_on:
+      teledesk-server:
+        condition: service_healthy
+    volumes:
+      - "${TELEDESK_DATA_DIR:-/var/lib/teledesk}/certs:/certs:ro"
+      - "${TELEDESK_LOG_DIR:-/var/log/teledesk}/coturn:/var/log/coturn"
+    command:
+      - -n
+      - "--listening-port=${COTURN_PORT:-3478}"
+      - "--listening-ip=${INTERNAL_IP:?Set INTERNAL_IP in .env}"
+      - "--relay-ip=${INTERNAL_IP:?Set INTERNAL_IP in .env}"
+      - "--external-ip=${EXTERNAL_IP:?Set EXTERNAL_IP in .env}/${INTERNAL_IP:?Set INTERNAL_IP in .env}"
+      - "--min-port=${MIN_PORT:-50000}"
+      - "--max-port=${MAX_PORT:-60000}"
+      - --fingerprint
+      - --use-auth-secret
+      - --dtls
+      - "--static-auth-secret=${COTURN_AUTH_SECRET:?Set COTURN_AUTH_SECRET in .env}"
+      - "--realm=${COTURN_REALM:-teledesk}"
+      - "--stateless-nonce-secret=${COTURN_STATELESS_NONCE_SECRET:?Set COTURN_STATELESS_NONCE_SECRET in .env}"
+      - --cert=/certs/api.teledesk.cn_bundle.crt
+      - --pkey=/certs/api.teledesk.cn.key
+      - --log-file=/var/log/coturn/turn.log
+      - --no-stdout-log
+      - "--log-min-level=${COTURN_LOG_LEVEL:-warning}"
+      - --new-log-timestamp
+      - --cli=false
+      - --no-multicast-peers
+      # Relay destinations: RFC 1918, IPv4 link-local, and Alibaba Cloud instance metadata.
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=100.100.100.200
+      - --proc-user=nobody
+      - --proc-group=nogroup
+    mem_limit: "${COTURN_MEMORY_LIMIT:-512m}"
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 524288
+        hard: 524288
+    logging:
+      driver: none

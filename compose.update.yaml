@@ -1,0 +1,8 @@
+# Optional override for the host updater. See docs/UPDATES.md.
+services:
+  teledesk-server:
+    environment:
+      TELEDESK_UPDATE_DIR: /run/teledesk-update
+    volumes:
+      - /var/lib/teledesk-updater/control:/run/teledesk-update:ro
+      - /var/lib/teledesk-updater/control/requests:/run/teledesk-update/requests:rw
