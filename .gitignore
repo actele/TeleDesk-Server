@@ -4,7 +4,10 @@ build/
 dist/
 cert/
 .env
+.env.*
+!.env.example
 /logs/
+*.log
 
 # MacOS Cache
 .DS_Store
@@ -12,6 +15,7 @@ cert/
 # VSCode cache
 .vscode
 .vs
+.idea/
 continuous-desk-server.code-workspace
 
 # CodeFree workspace
