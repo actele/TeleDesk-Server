@@ -16,7 +16,56 @@ cert/
 .vscode
 .vs
 .idea/
+.fleet/
+.history/
+*.swp
+*.swo
+*~
 continuous-desk-server.code-workspace
+
+# OS generated files
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# Python caches / virtualenvs (deploy and tooling scripts)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+.coverage.*
+
+# C/C++ and CMake intermediate output
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+CMakeCache.txt
+CMakeFiles/
+cmake-build-*/
+CMakeUserPresets.json
+compile_commands.json
+*.ninja
+*.pid
+
+# Local TLS material and runtime state
+*.pem
+!tests/**/*.pem
+
+# Temporary and merge artefacts
+*.orig
+*.rej
+*.bak
+*.tmp
+*.temp
+.cache/
 
 # CodeFree workspace
 .codefree/
